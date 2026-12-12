@@ -1,0 +1,225 @@
+"""Tests for Gemini AI calendar planner and action validation."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from src.ai_planner import AIPlannerError, GeminiCalendarPlanner, parse_action_plan
+from src.calendar_client import CalendarEvent
+
+TOKYO = ZoneInfo("Asia/Tokyo")
+NY = ZoneInfo("America/New_York")
+
+SAMPLE_EVENTS = [
+    CalendarEvent(
+        event_id="evt_sat_1",
+        title="CN-EN Study Session",
+        start=datetime(2026, 12, 12, 21, 0, tzinfo=TOKYO),
+        end=datetime(2026, 12, 12, 22, 30, tzinfo=TOKYO),
+        is_all_day=False,
+        recurring_event_id="master_cn_en",
+    ),
+    CalendarEvent(
+        event_id="evt_test_sun",
+        title="test",
+        start=datetime(2026, 12, 13, 15, 0, tzinfo=TOKYO),
+        end=datetime(2026, 12, 13, 16, 0, tzinfo=TOKYO),
+        is_all_day=False,
+        event_timezone="America/New_York",
+    ),
+]
+
+
+def test_parse_delete_plan() -> None:
+    raw = json.dumps(
+        {
+            "action": "delete",
+            "scope": "single",
+            "summary_reason": "Cancel this week's CN-EN Study Session.",
+            "target_event_id": "evt_sat_1",
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.action == "delete"
+    assert plan.scope == "single"
+    assert plan.target_event is not None
+    assert plan.target_event.event_id == "evt_sat_1"
+
+
+def test_parse_create_wall_clock_tokyo_converts_to_ny() -> None:
+    # 13:00 JST on Sunday Dec 13, 2026 = 23:00 EST on Saturday Dec 12 in America/New_York
+    # Weekly BYDAY must align to NY weekday (SA), NOT Tokyo weekday (SU), otherwise Google adds an extra Monday occurrence.
+    raw = json.dumps(
+        {
+            "action": "create",
+            "scope": "series",
+            "summary_reason": "Create weekly Sunday 1pm JST event registered in New York time.",
+            "target_event_id": None,
+            "title": "test",
+            "input_timezone": "Asia/Tokyo",
+            "start": "2026-12-13T13:00:00",
+            "end": "2026-12-13T14:00:00",
+            "recurrence_rrule": "RRULE:FREQ=WEEKLY;BYDAY=SU",
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.action == "create"
+    assert plan.event_timezone == "America/New_York"
+    assert plan.recurrence_rrule == "RRULE:FREQ=WEEKLY;BYDAY=SA"
+    assert plan.start == datetime(2026, 12, 12, 23, 0, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 13, 0, 0, tzinfo=NY)
+
+
+def test_parse_create_wall_clock_ny_directly() -> None:
+    raw = json.dumps(
+        {
+            "action": "create",
+            "scope": "single",
+            "summary_reason": "Create Sunday 3pm New York time event.",
+            "target_event_id": None,
+            "title": "test",
+            "input_timezone": "America/New_York",
+            "start": "2026-12-13T15:00:00",
+            "end": "2026-12-13T16:00:00",
+            "recurrence_rrule": None,
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.action == "create"
+    assert plan.event_timezone == "America/New_York"
+    assert plan.start == datetime(2026, 12, 13, 15, 0, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 13, 16, 0, tzinfo=NY)
+
+
+def test_parse_strips_accidental_z_suffix_for_non_utc_input_timezone() -> None:
+    raw = json.dumps(
+        {
+            "action": "create",
+            "scope": "single",
+            "summary_reason": "Create Sunday 3pm Tokyo event even if model appended Z.",
+            "title": "test",
+            "input_timezone": "Asia/Tokyo",
+            "start": "2026-12-13T15:00:00Z",
+            "end": "2026-12-13T16:00:00Z",
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.start == datetime(2026, 12, 13, 1, 0, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 13, 2, 0, tzinfo=NY)
+
+
+def test_invalid_input_timezone_raises_planner_error() -> None:
+    raw = json.dumps(
+        {
+            "action": "create",
+            "title": "test",
+            "input_timezone": "Invalid/Zone",
+            "start": "2026-12-13T15:00:00",
+        }
+    )
+    with pytest.raises(AIPlannerError):
+        parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+
+
+def test_parse_update_make_existing_event_weekly_recurring() -> None:
+    raw = json.dumps(
+        {
+            "action": "update",
+            "scope": "series",
+            "summary_reason": "Make the Sunday test event repeat weekly on Sundays.",
+            "target_event_id": "evt_test_sun",
+            "recurrence_rrule": "FREQ=WEEKLY;BYDAY=SU",
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.action == "update"
+    assert plan.target_event == SAMPLE_EVENTS[1]
+    assert plan.recurrence_rrule == "RRULE:FREQ=WEEKLY;BYDAY=SU"
+    assert plan.event_timezone == "America/New_York"
+
+
+def test_parse_update_preserves_duration_and_converts_to_ny() -> None:
+    raw = json.dumps(
+        {
+            "action": "update",
+            "summary_reason": "Move CN-EN Study Session 1 hour later.",
+            "target_event_id": "evt_sat_1",
+            "start": "2026-12-12T22:00:00+09:00",
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.action == "update"
+    assert plan.event_timezone == "America/New_York"
+    assert plan.start == datetime(2026, 12, 12, 8, 0, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 12, 9, 30, tzinfo=NY)
+
+
+def test_parse_unknown_target_id_falls_back_to_clarify() -> None:
+    raw = json.dumps(
+        {
+            "action": "delete",
+            "summary_reason": "Delete hallucinated event.",
+            "target_event_id": "non_existent_id",
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.action == "clarify"
+
+
+def test_gemini_planner_includes_weekday_and_strict_single_rule() -> None:
+    captured_prompt = ""
+
+    async def fake_requester(url: str, api_key: str, body: dict[str, Any]) -> dict[str, Any]:
+        nonlocal captured_prompt
+        captured_prompt = body["systemInstruction"]["parts"][0]["text"]
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "action": "create",
+                                        "scope": "single",
+                                        "summary_reason": "Re-add this Sunday's 15:00 JST test event.",
+                                        "target_event_id": None,
+                                        "title": "test",
+                                        "start": "2026-12-13T15:00:00+09:00",
+                                        "end": "2026-12-13T16:00:00+09:00",
+                                        "recurrence_rrule": None,
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    planner = GeminiCalendarPlanner(api_key="fake-key", requester=fake_requester)
+    plan = asyncio.run(
+        planner.plan(
+            instruction="Re-add this Sunday's 3pm test event",
+            events=SAMPLE_EVENTS,
+            now=datetime(2026, 12, 13, 1, 25, tzinfo=TOKYO),
+            default_timezone=TOKYO,
+        )
+    )
+    assert "Sunday, 2026-12-13T01:25:00+09:00" in captured_prompt
+    assert "ONE-TIME vs RECURRING (STRICT)" in captured_prompt
+    assert plan.action == "create"
+    assert plan.recurrence_rrule is None
+    assert plan.event_timezone == "America/New_York"
+    assert plan.start == datetime(2026, 12, 13, 1, 0, tzinfo=NY)
+
+
+def test_invalid_json_raises_planner_error() -> None:
+    with pytest.raises(AIPlannerError):
+        parse_action_plan("not json at all", SAMPLE_EVENTS, TOKYO)
