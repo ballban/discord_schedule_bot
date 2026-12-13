@@ -12,22 +12,5 @@ services:
       - /share/Container/discord_schedule_bot/data:/app/data
       - /share/Container/discord_schedule_bot/credentials:/app/credentials:ro
     labels:
+      # Managed by a standalone shared Watchtower container (WATCHTOWER_LABEL_ENABLE=true).
       com.centurylinklabs.watchtower.enable: "true"
-
-  watchtower:
-    image: containrrr/watchtower:latest
-    container_name: watchtower
-    restart: unless-stopped
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      # If your GHCR package is private, log in on the NAS once (`docker login ghcr.io`)
-      # and mount the Docker credentials file below:
-      # - /root/.docker/config.json:/config.json:ro
-    environment:
-      TZ: Asia/Tokyo
-      WATCHTOWER_LABEL_ENABLE: "true"
-      WATCHTOWER_CLEANUP: "true"
-      # Check every 5 minutes while actively iterating (lightweight manifest HEAD check).
-      # Once the bot is stable, switch to a daily schedule (e.g. 04:15) and remove WATCHTOWER_POLL_INTERVAL:
-      # WATCHTOWER_SCHEDULE: "0 15 4 * * *"
-      WATCHTOWER_POLL_INTERVAL: "300"
