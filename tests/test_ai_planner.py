@@ -282,6 +282,66 @@ def test_parse_invalid_or_zero_shift_minutes() -> None:
             parse_action_plan(bad_raw, SAMPLE_EVENTS, TOKYO)
 
 
+def test_parse_update_duration_delta_shorten_and_extend() -> None:
+    # evt_sat_1 is 21:00-22:30 JST (07:00-08:30 EST). Shortening by 30m keeps start at 07:00 EST and moves end to 08:00 EST.
+    shorten_raw = json.dumps(
+        {
+            "action": "update",
+            "scope": "single",
+            "summary_reason": "Shorten CN-EN Study Session by 30 minutes.",
+            "target_event_id": "evt_sat_1",
+            "shift_minutes": None,
+            "duration_delta_minutes": -30,
+        }
+    )
+    plan = parse_action_plan(shorten_raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.start == datetime(2026, 12, 12, 7, 0, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 12, 8, 0, tzinfo=NY)
+
+    # Extending evt_test_sun (01:00-02:00 EST) by 60m keeps start at 01:00 EST and moves end to 03:00 EST.
+    extend_raw = json.dumps(
+        {
+            "action": "update",
+            "scope": "single",
+            "summary_reason": "Extend test event by 1 hour.",
+            "target_event_id": "evt_test_sun",
+            "duration_delta_minutes": 60,
+        }
+    )
+    extend_plan = parse_action_plan(extend_raw, SAMPLE_EVENTS, TOKYO)
+    assert extend_plan.start == datetime(2026, 12, 13, 1, 0, tzinfo=NY)
+    assert extend_plan.end == datetime(2026, 12, 13, 3, 0, tzinfo=NY)
+
+
+def test_parse_update_combined_shift_and_duration_delta() -> None:
+    # Start 30m later while keeping end fixed: shift=+30, duration_delta=-30.
+    raw = json.dumps(
+        {
+            "action": "update",
+            "scope": "single",
+            "summary_reason": "Start CN-EN Study Session 30m later with same end time.",
+            "target_event_id": "evt_sat_1",
+            "shift_minutes": 30,
+            "duration_delta_minutes": -30,
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.start == datetime(2026, 12, 12, 7, 30, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 12, 8, 30, tzinfo=NY)
+
+
+def test_parse_update_duration_delta_too_short_raises() -> None:
+    raw = json.dumps(
+        {
+            "action": "update",
+            "target_event_id": "evt_sat_1",
+            "duration_delta_minutes": -90,
+        }
+    )
+    with pytest.raises(AIPlannerError):
+        parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+
+
 def test_invalid_json_raises_planner_error() -> None:
     with pytest.raises(AIPlannerError):
         parse_action_plan("not json at all", SAMPLE_EVENTS, TOKYO)

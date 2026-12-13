@@ -113,24 +113,24 @@ def _normalize_rrule(value: Any) -> str | None:
     return rrule
 
 
-def _parse_shift_minutes(value: Any) -> int | None:
+def _parse_optional_minutes(value: Any, field_name: str) -> int | None:
     if value is None:
         return None
     if isinstance(value, bool):
-        raise AIPlannerError(f"Invalid shift_minutes: {value!r}")
+        raise AIPlannerError(f"Invalid {field_name}: {value!r}")
     if isinstance(value, int):
         minutes = value
     elif isinstance(value, float):
         if not value.is_integer():
-            raise AIPlannerError(f"shift_minutes must be a whole number of minutes, got: {value!r}")
+            raise AIPlannerError(f"{field_name} must be a whole number of minutes, got: {value!r}")
         minutes = int(value)
     elif isinstance(value, str) and value.strip():
         try:
             minutes = int(value.strip())
         except ValueError as exc:
-            raise AIPlannerError(f"Invalid shift_minutes: {value!r}") from exc
+            raise AIPlannerError(f"Invalid {field_name}: {value!r}") from exc
     else:
-        raise AIPlannerError(f"Invalid shift_minutes: {value!r}")
+        raise AIPlannerError(f"Invalid {field_name}: {value!r}")
 
     return None if minutes == 0 else minutes
 
@@ -220,7 +220,11 @@ def parse_action_plan(
     ny_tz = ZoneInfo(DEFAULT_EVENT_TIMEZONE)
     start_dt = _parse_iso_datetime(payload.get("start"), input_tz)
     end_dt = _parse_iso_datetime(payload.get("end"), input_tz)
-    shift_minutes = _parse_shift_minutes(payload.get("shift_minutes"))
+    shift_minutes = _parse_optional_minutes(payload.get("shift_minutes"), "shift_minutes")
+    duration_delta_minutes = _parse_optional_minutes(
+        payload.get("duration_delta_minutes"),
+        "duration_delta_minutes",
+    )
     location_raw = payload.get("location")
     location = str(location_raw).strip() if isinstance(location_raw, str) and location_raw.strip() else None
     desc_raw = payload.get("description")
@@ -253,10 +257,11 @@ def parse_action_plan(
 
     # action == "update"
     assert target_event is not None
-    if shift_minutes is not None:
-        delta = timedelta(minutes=shift_minutes)
-        start_dt = target_event.start + delta
-        end_dt = target_event.end + delta
+    if shift_minutes is not None or duration_delta_minutes is not None:
+        shift_delta = timedelta(minutes=shift_minutes or 0)
+        duration_delta = timedelta(minutes=duration_delta_minutes or 0)
+        start_dt = target_event.start + shift_delta
+        end_dt = target_event.end + shift_delta + duration_delta
     elif start_dt is not None and end_dt is None:
         duration = target_event.end - target_event.start
         if duration <= timedelta(0):
@@ -418,7 +423,8 @@ class GeminiCalendarPlanner:
             '  "input_timezone": "IANA timezone of start/end wall-clock time (e.g. Asia/Tokyo or America/New_York), or null",\n'
             '  "start": "Local wall-clock ISO-8601 datetime WITHOUT offset or Z (e.g. 2026-12-13T15:00:00), or null",\n'
             '  "end": "Local wall-clock ISO-8601 datetime WITHOUT offset or Z (e.g. 2026-12-13T16:00:00), or null",\n'
-            '  "shift_minutes": "Integer minutes to shift an existing event on update (e.g. 60 for +1h, -30 for -30m); when set, keep start/end/input_timezone null, else null",\n'
+            '  "shift_minutes": "Integer minutes to shift BOTH start and end together keeping duration unchanged (e.g. 60 for 1h later, -30 for 30m earlier); when set, keep start/end/input_timezone null, else null",\n'
+            '  "duration_delta_minutes": "Integer minutes to change ONLY the event duration by moving end while keeping start unchanged (e.g. -30 to shorten by 30m, 60 to extend by 1h); when set, keep start/end/input_timezone null, else null",\n'
             '  "recurrence_rrule": "RFC 5545 RRULE string when explicitly recurring, else null",\n'
             '  "location": "New/updated location, or null",\n'
             '  "description": "New/updated description, or null"\n'
@@ -431,10 +437,15 @@ class GeminiCalendarPlanner:
             "(e.g. 'RRULE:FREQ=WEEKLY;BYDAY=SU') when the user explicitly requests repetition ('every week', 'weekly', '每周', '每周日', 'make it weekly'). "
             "If the user refers to a single date/week (e.g. 'this Sunday / 这周日', 're-add this Sunday's deleted event'), keep `recurrence_rrule` as `null`. "
             "For recurring creation, start on the earliest upcoming occurrence >= `Current datetime` (e.g. at Sunday 02:27, Sunday 13:00 is TODAY, not next week) unless the user says 'starting next week'.\n"
-            "4. RELATIVE SHIFTS vs WALL-CLOCK TIME (NO MATH, NO Z): "
-            "For pure relative time shifts on an existing event (e.g., 'delay by 1 hour / 往后延1小时', '30 minutes earlier / 提前30分钟'), "
-            "set `shift_minutes` (e.g., `60` or `-30`) and leave `start`, `end`, and `input_timezone` as `null` — never set both `shift_minutes` and `start`/`end`. "
-            "For absolute times (`create` or moving to a specific time): never convert timezones yourself and never append `Z` or UTC offsets. "
+            "4. RELATIVE SHIFTS vs DURATION CHANGES vs WALL-CLOCK TIME (NO MATH, NO Z): "
+            "Distinguish shifting the whole event from changing its length: "
+            "(a) Moving BOTH start and end together (e.g., 'delay by 1 hour / 往后延1小时', '30 minutes earlier / 提前30分钟'): "
+            "set `shift_minutes` (e.g., `60` or `-30`) and keep `duration_delta_minutes=null`. "
+            "(b) Changing ONLY the duration / end time while keeping start fixed (e.g., 'shorten by 30 minutes / 缩短半小时', 'extend by 1 hour / 延长1小时'): "
+            "set `duration_delta_minutes` (e.g., `-30` or `60`) and keep `shift_minutes=null`. "
+            "(c) If moving start while keeping end fixed (e.g., 'start 30m later, end unchanged'), set `shift_minutes=30` and `duration_delta_minutes=-30`. "
+            "Whenever `shift_minutes` or `duration_delta_minutes` is set, leave `start`, `end`, and `input_timezone` as `null`. "
+            "For absolute times (`create` or moving to a specific clock time): never convert timezones yourself and never append `Z` or UTC offsets. "
             f"`input_timezone` depends ONLY on the user's instruction: if the user does not explicitly name a timezone, set `input_timezone` to `{default_timezone.key}` "
             "and write their spoken wall-clock time directly in `start`/`end` (e.g. 3pm -> `2026-12-13T15:00:00`). "
             "If the user explicitly names a timezone (e.g. 'New York time 3pm / 纽约时间下午3点'), set `input_timezone` to that IANA timezone "
