@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Literal
@@ -21,10 +23,25 @@ EditScope = Literal["single", "series"]
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 RRULE_WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+RETRYABLE_STATUS_CODE = 503
+DEFAULT_RETRY_DELAY_SECONDS = 3.0
+DEFAULT_MAX_RETRIES = 2
+
+logger = logging.getLogger(__name__)
 
 
 class AIPlannerError(RuntimeError):
     """Raised when Gemini returns an invalid or unparseable calendar plan."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _is_503_error(exc: AIPlannerError) -> bool:
+    if exc.status_code is not None:
+        return exc.status_code == RETRYABLE_STATUS_CODE
+    return f"Gemini API error ({RETRYABLE_STATUS_CODE}):" in str(exc)
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,10 +321,22 @@ async def _default_gemini_request(
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.post(url, json=body) as response:
-            data = await response.json(content_type=None)
+            raw_body = await response.text()
+            try:
+                data = json.loads(raw_body) if raw_body else {}
+            except json.JSONDecodeError:
+                data = None
             if response.status >= 400:
-                msg = data.get("error", {}).get("message", str(data))
-                raise AIPlannerError(f"Gemini API error ({response.status}): {msg}")
+                if isinstance(data, dict):
+                    msg = data.get("error", {}).get("message", raw_body)
+                else:
+                    msg = raw_body or response.reason or "Unknown error"
+                raise AIPlannerError(
+                    f"Gemini API error ({response.status}): {msg}",
+                    status_code=response.status,
+                )
+            if not isinstance(data, dict):
+                raise AIPlannerError("Gemini API returned a non-JSON response")
             return data
 
 
@@ -319,10 +348,16 @@ class GeminiCalendarPlanner:
         api_key: str,
         model: str = "gemini-2.5-flash",
         requester: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_delay_seconds: float = DEFAULT_RETRY_DELAY_SECONDS,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self.api_key = api_key
         self.model = model
         self._requester = requester or _default_gemini_request
+        self.max_retries = max(0, max_retries)
+        self.retry_delay_seconds = max(0.0, retry_delay_seconds)
+        self._sleep = sleep or asyncio.sleep
 
     def _build_system_instruction(
         self,
@@ -410,6 +445,27 @@ class GeminiCalendarPlanner:
             "6. Never invent an event_id. Only set fields that are being created or changed; keep unchanged fields null."
         )
 
+    async def _request_with_retry(
+        self,
+        url: str,
+        body: dict[str, Any],
+    ) -> dict[str, Any]:
+        for attempt in range(self.max_retries + 1):
+            try:
+                return await self._requester(url, self.api_key, body)
+            except AIPlannerError as exc:
+                if not _is_503_error(exc) or attempt >= self.max_retries:
+                    raise
+                logger.warning(
+                    "Gemini API returned 503 (attempt %d/%d); retrying in %.1fs: %s",
+                    attempt + 1,
+                    self.max_retries + 1,
+                    self.retry_delay_seconds,
+                    exc,
+                )
+                await self._sleep(self.retry_delay_seconds)
+        raise AssertionError("Unreachable")
+
     async def plan(
         self,
         instruction: str,
@@ -435,7 +491,7 @@ class GeminiCalendarPlanner:
                 "responseMimeType": "application/json",
             },
         }
-        response_data = await self._requester(url, self.api_key, body)
+        response_data = await self._request_with_retry(url, body)
         candidates = response_data.get("candidates") or []
         if not candidates:
             raise AIPlannerError("Gemini returned no candidate responses")

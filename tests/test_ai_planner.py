@@ -285,3 +285,122 @@ def test_parse_invalid_or_zero_shift_minutes() -> None:
 def test_invalid_json_raises_planner_error() -> None:
     with pytest.raises(AIPlannerError):
         parse_action_plan("not json at all", SAMPLE_EVENTS, TOKYO)
+
+
+def test_gemini_planner_retries_503_and_succeeds() -> None:
+    attempts = 0
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
+
+    async def fake_requester(url: str, api_key: str, body: dict[str, Any]) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise AIPlannerError(
+                "Gemini API error (503): This model is currently experiencing high demand.",
+                status_code=503,
+            )
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "action": "delete",
+                                        "scope": "single",
+                                        "summary_reason": "Cancel this week's CN-EN Study Session.",
+                                        "target_event_id": "evt_sat_1",
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    planner = GeminiCalendarPlanner(
+        api_key="fake-key",
+        requester=fake_requester,
+        sleep=fake_sleep,
+    )
+    plan = asyncio.run(
+        planner.plan(
+            instruction="Cancel this Saturday's session",
+            events=SAMPLE_EVENTS,
+            now=datetime(2026, 12, 13, 10, 5, tzinfo=TOKYO),
+            default_timezone=TOKYO,
+        )
+    )
+    assert attempts == 3
+    assert sleep_delays == [3.0, 3.0]
+    assert plan.action == "delete"
+    assert plan.target_event == SAMPLE_EVENTS[0]
+
+
+def test_gemini_planner_raises_after_max_503_retries() -> None:
+    attempts = 0
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
+
+    async def fake_requester(url: str, api_key: str, body: dict[str, Any]) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        raise AIPlannerError(
+            "Gemini API error (503): This model is currently experiencing high demand.",
+        )
+
+    planner = GeminiCalendarPlanner(
+        api_key="fake-key",
+        requester=fake_requester,
+        sleep=fake_sleep,
+    )
+    with pytest.raises(AIPlannerError, match="Gemini API error \\(503\\)"):
+        asyncio.run(
+            planner.plan(
+                instruction="Cancel this Saturday's session",
+                events=SAMPLE_EVENTS,
+                now=datetime(2026, 12, 13, 10, 5, tzinfo=TOKYO),
+                default_timezone=TOKYO,
+            )
+        )
+
+    assert attempts == 3
+    assert sleep_delays == [3.0, 3.0]
+
+
+def test_gemini_planner_does_not_retry_non_503_errors() -> None:
+    attempts = 0
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
+
+    async def fake_requester(url: str, api_key: str, body: dict[str, Any]) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        raise AIPlannerError("Gemini API error (400): Bad request", status_code=400)
+
+    planner = GeminiCalendarPlanner(
+        api_key="fake-key",
+        requester=fake_requester,
+        sleep=fake_sleep,
+    )
+    with pytest.raises(AIPlannerError, match="400"):
+        asyncio.run(
+            planner.plan(
+                instruction="Cancel this Saturday's session",
+                events=SAMPLE_EVENTS,
+                now=datetime(2026, 12, 13, 10, 5, tzinfo=TOKYO),
+                default_timezone=TOKYO,
+            )
+        )
+
+    assert attempts == 1
+    assert sleep_delays == []
