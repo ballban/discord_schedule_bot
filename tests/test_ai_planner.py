@@ -342,6 +342,87 @@ def test_parse_update_duration_delta_too_short_raises() -> None:
         parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
 
 
+def test_parse_update_target_duration_minutes_across_midnight() -> None:
+    midnight_event = CalendarEvent(
+        event_id="evt_jp_en",
+        title="Japanese-English study",
+        start=datetime(2026, 12, 13, 23, 0, tzinfo=TOKYO),
+        end=datetime(2026, 12, 14, 2, 30, tzinfo=TOKYO),
+        is_all_day=False,
+    )
+    raw = json.dumps(
+        {
+            "action": "update",
+            "scope": "single",
+            "summary_reason": "Change the duration of Japanese-English study to 1 hour.",
+            "target_event_id": "evt_jp_en",
+            "duration_minutes": 60,
+        }
+    )
+    plan = parse_action_plan(raw, [midnight_event], TOKYO)
+    assert plan.start == datetime(2026, 12, 13, 9, 0, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 13, 10, 0, tzinfo=NY)
+
+
+def test_parse_update_duration_minutes_with_new_start_and_shift() -> None:
+    new_start_raw = json.dumps(
+        {
+            "action": "update",
+            "scope": "single",
+            "target_event_id": "evt_sat_1",
+            "input_timezone": "Asia/Tokyo",
+            "start": "2026-12-13T15:00:00",
+            "duration_minutes": 90,
+        }
+    )
+    plan = parse_action_plan(new_start_raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.start == datetime(2026, 12, 13, 1, 0, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 13, 2, 30, tzinfo=NY)
+
+    shift_raw = json.dumps(
+        {
+            "action": "update",
+            "scope": "single",
+            "target_event_id": "evt_sat_1",
+            "shift_minutes": 60,
+            "duration_minutes": 120,
+        }
+    )
+    shift_plan = parse_action_plan(shift_raw, SAMPLE_EVENTS, TOKYO)
+    assert shift_plan.start == datetime(2026, 12, 12, 8, 0, tzinfo=NY)
+    assert shift_plan.end == datetime(2026, 12, 12, 10, 0, tzinfo=NY)
+
+
+def test_parse_create_with_duration_minutes() -> None:
+    raw = json.dumps(
+        {
+            "action": "create",
+            "scope": "single",
+            "title": "Study Session",
+            "input_timezone": "Asia/Tokyo",
+            "start": "2026-12-13T15:00:00",
+            "end": None,
+            "duration_minutes": 90,
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.start == datetime(2026, 12, 13, 1, 0, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 13, 2, 30, tzinfo=NY)
+
+
+def test_parse_invalid_duration_minutes_raises() -> None:
+    for bad_duration in (0, -30, "abc", False):
+        raw = json.dumps(
+            {
+                "action": "update",
+                "target_event_id": "evt_sat_1",
+                "duration_minutes": bad_duration,
+            }
+        )
+        with pytest.raises(AIPlannerError):
+            parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+
+
 def test_invalid_json_raises_planner_error() -> None:
     with pytest.raises(AIPlannerError):
         parse_action_plan("not json at all", SAMPLE_EVENTS, TOKYO)
