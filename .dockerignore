@@ -1,0 +1,20 @@
+.git
+.github
+.venv
+venv
+__pycache__
+*.py[cod]
+*.pyo
+.pytest_cache
+
+# Keep secrets, local credentials, and runtime state out of the image.
+.env
+.env.*
+!.env.example
+credentials/*.json
+data/
+
+# Test suite and docs are unnecessary in the runtime image.
+tests/
+README.md
+AGENTS.md
