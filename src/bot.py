@@ -29,6 +29,7 @@ from src.guild_settings import (
     GuildSettingsStore,
 )
 from src.scheduler import next_weekly_run
+from src.version import VersionInfo, get_version_info
 
 logger = logging.getLogger(__name__)
 
@@ -330,6 +331,7 @@ class StudyScheduleBot(discord.Client):
         config: BotConfig,
         calendar_client: CalendarBackend,
         ai_planner: GeminiCalendarPlanner | None = None,
+        version_info: VersionInfo | None = None,
     ) -> None:
         intents = discord.Intents.default()
         super().__init__(intents=intents)
@@ -337,6 +339,7 @@ class StudyScheduleBot(discord.Client):
         self.config = config
         self.calendar_client = calendar_client
         self.ai_planner = ai_planner
+        self.version_info = version_info or get_version_info()
         self.settings_store = GuildSettingsStore(config.guild_settings_file)
         self.snapshot_store = CalendarSnapshotStore(config.calendar_snapshot_file)
         self._next_run_by_guild: dict[int, datetime] = {}
@@ -684,6 +687,11 @@ class StudyScheduleBot(discord.Client):
             embed.add_field(
                 name="Display Timezones",
                 value=", ".join(DEFAULT_DISPLAY_TIMEZONES),
+                inline=True,
+            )
+            embed.add_field(
+                name="Bot Version",
+                value=self.version_info.format_for_discord(),
                 inline=True,
             )
             embed.add_field(name="Gemini AI (/ai)", value=ai_status, inline=False)

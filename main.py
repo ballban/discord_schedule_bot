@@ -14,6 +14,7 @@ from src.calendar_client import (
     PublicICalClient,
 )
 from src.config import ConfigError, load_config
+from src.version import get_version_info
 
 
 def main() -> int:
@@ -48,10 +49,14 @@ def main() -> int:
         else None
     )
 
+    version_info = get_version_info(base_dir=project_root)
+    logging.getLogger(__name__).info("Starting discord_schedule_bot %s", version_info.short_label)
+
     bot = StudyScheduleBot(
         config=config,
         calendar_client=calendar_client,
         ai_planner=ai_planner,
+        version_info=version_info,
     )
     bot.run(config.discord_token, log_handler=None)
     return 0
