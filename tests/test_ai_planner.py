@@ -213,11 +213,73 @@ def test_gemini_planner_includes_weekday_and_strict_single_rule() -> None:
         )
     )
     assert "Sunday, 2026-12-13T01:25:00+09:00" in captured_prompt
+    assert "Current datetime (America/New_York): Saturday, 2026-12-12T11:25:00-05:00" in captured_prompt
+    assert "Known events (all start/end below are in Asia/Tokyo):" in captured_prompt
+    assert '"event_timezone"' not in captured_prompt
     assert "ONE-TIME vs RECURRING (STRICT)" in captured_prompt
     assert plan.action == "create"
     assert plan.recurrence_rrule is None
     assert plan.event_timezone == "America/New_York"
     assert plan.start == datetime(2026, 12, 13, 1, 0, tzinfo=NY)
+
+
+def test_parse_update_relative_shift_minutes_ignores_tz_confusion() -> None:
+    # Target event evt_sat_1 is 21:00-22:30 JST on Dec 12 = 07:00-08:30 EST on Dec 12.
+    # Shifting +60m must yield 08:00-09:30 EST (22:00-23:30 JST), even if input_timezone is set.
+    raw = json.dumps(
+        {
+            "action": "update",
+            "scope": "single",
+            "summary_reason": "Delay CN-EN Study Session by 1 hour.",
+            "target_event_id": "evt_sat_1",
+            "input_timezone": "America/New_York",
+            "start": None,
+            "end": None,
+            "shift_minutes": 60,
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.action == "update"
+    assert plan.event_timezone == "America/New_York"
+    assert plan.start == datetime(2026, 12, 12, 8, 0, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 12, 9, 30, tzinfo=NY)
+
+
+def test_parse_update_relative_shift_minutes_negative() -> None:
+    raw = json.dumps(
+        {
+            "action": "update",
+            "scope": "single",
+            "summary_reason": "Move test event 30 minutes earlier.",
+            "target_event_id": "evt_test_sun",
+            "shift_minutes": -30,
+        }
+    )
+    plan = parse_action_plan(raw, SAMPLE_EVENTS, TOKYO)
+    assert plan.start == datetime(2026, 12, 13, 0, 30, tzinfo=NY)
+    assert plan.end == datetime(2026, 12, 13, 1, 30, tzinfo=NY)
+
+
+def test_parse_invalid_or_zero_shift_minutes() -> None:
+    zero_raw = json.dumps(
+        {
+            "action": "update",
+            "target_event_id": "evt_sat_1",
+            "shift_minutes": 0,
+        }
+    )
+    assert parse_action_plan(zero_raw, SAMPLE_EVENTS, TOKYO).action == "clarify"
+
+    for bad_val in ("abc", True, 12.5):
+        bad_raw = json.dumps(
+            {
+                "action": "update",
+                "target_event_id": "evt_sat_1",
+                "shift_minutes": bad_val,
+            }
+        )
+        with pytest.raises(AIPlannerError):
+            parse_action_plan(bad_raw, SAMPLE_EVENTS, TOKYO)
 
 
 def test_invalid_json_raises_planner_error() -> None:

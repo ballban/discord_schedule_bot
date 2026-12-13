@@ -96,6 +96,28 @@ def _normalize_rrule(value: Any) -> str | None:
     return rrule
 
 
+def _parse_shift_minutes(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise AIPlannerError(f"Invalid shift_minutes: {value!r}")
+    if isinstance(value, int):
+        minutes = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            raise AIPlannerError(f"shift_minutes must be a whole number of minutes, got: {value!r}")
+        minutes = int(value)
+    elif isinstance(value, str) and value.strip():
+        try:
+            minutes = int(value.strip())
+        except ValueError as exc:
+            raise AIPlannerError(f"Invalid shift_minutes: {value!r}") from exc
+    else:
+        raise AIPlannerError(f"Invalid shift_minutes: {value!r}")
+
+    return None if minutes == 0 else minutes
+
+
 def _align_weekly_rrule(rrule: str | None, start_ny: datetime) -> str | None:
     """Align a single-day weekly RRULE's BYDAY to the event's weekday in America/New_York."""
     if rrule is None:
@@ -181,6 +203,7 @@ def parse_action_plan(
     ny_tz = ZoneInfo(DEFAULT_EVENT_TIMEZONE)
     start_dt = _parse_iso_datetime(payload.get("start"), input_tz)
     end_dt = _parse_iso_datetime(payload.get("end"), input_tz)
+    shift_minutes = _parse_shift_minutes(payload.get("shift_minutes"))
     location_raw = payload.get("location")
     location = str(location_raw).strip() if isinstance(location_raw, str) and location_raw.strip() else None
     desc_raw = payload.get("description")
@@ -213,7 +236,11 @@ def parse_action_plan(
 
     # action == "update"
     assert target_event is not None
-    if start_dt is not None and end_dt is None:
+    if shift_minutes is not None:
+        delta = timedelta(minutes=shift_minutes)
+        start_dt = target_event.start + delta
+        end_dt = target_event.end + delta
+    elif start_dt is not None and end_dt is None:
         duration = target_event.end - target_event.start
         if duration <= timedelta(0):
             duration = timedelta(hours=1)
@@ -322,7 +349,6 @@ class GeminiCalendarPlanner:
                     "weekday": ev_local.strftime("%A"),
                     "start": ev_local.isoformat(),
                     "end": ev.end.astimezone(default_timezone).isoformat(),
-                    "event_timezone": ev.event_timezone,
                     "is_recurring": ev.recurring_event_id is not None,
                     "is_all_day": ev.is_all_day,
                     "location": ev.location,
@@ -331,14 +357,22 @@ class GeminiCalendarPlanner:
 
         this_sun = (this_end - timedelta(days=1)).strftime("%Y-%m-%d")
         next_sun = (next_end - timedelta(days=1)).strftime("%Y-%m-%d")
+        ny_now = now.astimezone(ZoneInfo(DEFAULT_EVENT_TIMEZONE))
+        ny_now_line = (
+            f"Current datetime ({DEFAULT_EVENT_TIMEZONE}): {ny_now.strftime('%A')}, {ny_now.isoformat()}\n"
+            if default_timezone.key != DEFAULT_EVENT_TIMEZONE
+            else ""
+        )
 
         return (
             "You are an expert Google Calendar scheduling assistant for a Discord study group.\n"
             "Convert the user's request (in Chinese, English, or Japanese) into ONE JSON object.\n\n"
-            f"Current datetime: {local_now.strftime('%A')}, {local_now.isoformat()} ({default_timezone.key})\n"
+            f"Current datetime ({default_timezone.key}): {local_now.strftime('%A')}, {local_now.isoformat()}\n"
+            f"{ny_now_line}"
             f"this_week (Mon-Sun): {this_start:%Y-%m-%d} to {this_sun}\n"
             f"next_week (Mon-Sun): {next_start:%Y-%m-%d} to {next_sun}\n"
-            f"Known events:\n{json.dumps(serialized_events, ensure_ascii=False)}\n\n"
+            f"Known events (all start/end below are in {default_timezone.key}):\n"
+            f"{json.dumps(serialized_events, ensure_ascii=False)}\n\n"
             "Output ONLY a JSON object matching this schema:\n"
             "{\n"
             '  "action": "create" | "update" | "delete" | "clarify",\n'
@@ -346,9 +380,10 @@ class GeminiCalendarPlanner:
             '  "summary_reason": "Concise English explanation of the change or clarification question",\n'
             '  "target_event_id": "Exact event_id from known events (required for update/delete, else null)",\n'
             '  "title": "New/updated title, or null",\n'
-            '  "input_timezone": "IANA timezone of start/end wall-clock time (e.g. Asia/Tokyo or America/New_York)",\n'
+            '  "input_timezone": "IANA timezone of start/end wall-clock time (e.g. Asia/Tokyo or America/New_York), or null",\n'
             '  "start": "Local wall-clock ISO-8601 datetime WITHOUT offset or Z (e.g. 2026-12-13T15:00:00), or null",\n'
             '  "end": "Local wall-clock ISO-8601 datetime WITHOUT offset or Z (e.g. 2026-12-13T16:00:00), or null",\n'
+            '  "shift_minutes": "Integer minutes to shift an existing event on update (e.g. 60 for +1h, -30 for -30m); when set, keep start/end/input_timezone null, else null",\n'
             '  "recurrence_rrule": "RFC 5545 RRULE string when explicitly recurring, else null",\n'
             '  "location": "New/updated location, or null",\n'
             '  "description": "New/updated description, or null"\n'
@@ -361,10 +396,15 @@ class GeminiCalendarPlanner:
             "(e.g. 'RRULE:FREQ=WEEKLY;BYDAY=SU') when the user explicitly requests repetition ('every week', 'weekly', '每周', '每周日', 'make it weekly'). "
             "If the user refers to a single date/week (e.g. 'this Sunday / 这周日', 're-add this Sunday's deleted event'), keep `recurrence_rrule` as `null`. "
             "For recurring creation, start on the earliest upcoming occurrence >= `Current datetime` (e.g. at Sunday 02:27, Sunday 13:00 is TODAY, not next week) unless the user says 'starting next week'.\n"
-            "4. WALL-CLOCK TIME + INPUT TIMEZONE (NO MATH, NO Z): Never convert timezones yourself and never append `Z` or UTC offsets. "
-            f"If the user does not name a timezone, set `input_timezone` to `{default_timezone.key}` and write their spoken wall-clock time directly in `start`/`end` "
-            "(e.g. 3pm -> `2026-12-13T15:00:00`). If the user names a timezone (e.g. 'New York time 3pm / 纽约时间下午3点'), set "
-            "`input_timezone` to that IANA timezone (e.g. `America/New_York`) and write `2026-12-13T15:00:00`. Python handles DST and converts everything to `America/New_York`.\n"
+            "4. RELATIVE SHIFTS vs WALL-CLOCK TIME (NO MATH, NO Z): "
+            "For pure relative time shifts on an existing event (e.g., 'delay by 1 hour / 往后延1小时', '30 minutes earlier / 提前30分钟'), "
+            "set `shift_minutes` (e.g., `60` or `-30`) and leave `start`, `end`, and `input_timezone` as `null` — never set both `shift_minutes` and `start`/`end`. "
+            "For absolute times (`create` or moving to a specific time): never convert timezones yourself and never append `Z` or UTC offsets. "
+            f"`input_timezone` depends ONLY on the user's instruction: if the user does not explicitly name a timezone, set `input_timezone` to `{default_timezone.key}` "
+            "and write their spoken wall-clock time directly in `start`/`end` (e.g. 3pm -> `2026-12-13T15:00:00`). "
+            "If the user explicitly names a timezone (e.g. 'New York time 3pm / 纽约时间下午3点'), set `input_timezone` to that IANA timezone "
+            "(e.g. `America/New_York`) and write `2026-12-13T15:00:00` (using the date in that timezone if they say today/tomorrow). "
+            "Python handles DST and converts everything to `America/New_York`.\n"
             "5. SINGLE vs SERIES: For recurring events (`is_recurring=true`), use `scope='single'` when cancelling/moving just this week's instance, "
             "and `scope='series'` when changing or deleting the entire weekly series.\n"
             "6. Never invent an event_id. Only set fields that are being created or changed; keep unchanged fields null."
