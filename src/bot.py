@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
+import sys
+import time
 from datetime import datetime, timedelta
 from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -22,6 +25,11 @@ from src.calendar_client import (
     has_overlapping_changes,
 )
 from src.config import BotConfig, WEEKDAY_LABELS, parse_reminder_time
+from src.debug_notifier import (
+    StartupLogBuffer,
+    build_error_embed,
+    build_startup_log_embed,
+)
 from src.formatter import build_schedule_embed
 from src.guild_settings import (
     DEFAULT_DISPLAY_TIMEZONES,
@@ -186,6 +194,7 @@ class CalendarConfirmView(discord.ui.View):
         plan: CalendarActionPlan,
         calendar_client: CalendarBackend,
         on_committed: Callable[[], Awaitable[str | None]] | None = None,
+        on_error: Callable[[str, BaseException], Awaitable[None]] | None = None,
         timeout: float = 120.0,
     ) -> None:
         super().__init__(timeout=timeout)
@@ -193,6 +202,7 @@ class CalendarConfirmView(discord.ui.View):
         self.plan = plan
         self.calendar_client = calendar_client
         self._on_committed = on_committed
+        self._on_error = on_error
         self.message: discord.Message | None = None
 
         confirm_style = (
@@ -234,6 +244,8 @@ class CalendarConfirmView(discord.ui.View):
                 await self.calendar_client.get_schedule(force_refresh=True)
         except Exception as exc:
             logger.exception("Failed to execute AI calendar action")
+            if self._on_error is not None:
+                await self._on_error("AI calendar confirmation (/ai)", exc)
             await interaction.edit_original_response(
                 content=f"❌ Failed to update Google Calendar: `{exc}`",
                 view=self,
@@ -332,6 +344,8 @@ class StudyScheduleBot(discord.Client):
         calendar_client: CalendarBackend,
         ai_planner: GeminiCalendarPlanner | None = None,
         version_info: VersionInfo | None = None,
+        startup_log_buffer: StartupLogBuffer | None = None,
+        error_cooldown_seconds: float = 300.0,
     ) -> None:
         intents = discord.Intents.default()
         super().__init__(intents=intents)
@@ -340,6 +354,10 @@ class StudyScheduleBot(discord.Client):
         self.calendar_client = calendar_client
         self.ai_planner = ai_planner
         self.version_info = version_info or get_version_info()
+        self.startup_log_buffer = startup_log_buffer
+        self._error_cooldown_seconds = error_cooldown_seconds
+        self._startup_report_sent = False
+        self._last_error_sent: dict[tuple[str, str, str], tuple[float, int]] = {}
         self.settings_store = GuildSettingsStore(config.guild_settings_file)
         self.snapshot_store = CalendarSnapshotStore(config.calendar_snapshot_file)
         self._next_run_by_guild: dict[int, datetime] = {}
@@ -532,6 +550,15 @@ class StudyScheduleBot(discord.Client):
                 )
             except Exception as exc:
                 logger.exception("AI planning failed")
+                await self.report_error(
+                    "Command /ai (planning)",
+                    exc,
+                    extra=(
+                        f"User: {interaction.user} ({interaction.user.id})\n"
+                        f"Guild: {interaction.guild_id}\n"
+                        f"Instruction: {instruction[:200]}"
+                    ),
+                )
                 await interaction.followup.send(f"❌ AI request failed: `{exc}`", ephemeral=True)
                 return
 
@@ -564,11 +591,23 @@ class StudyScheduleBot(discord.Client):
                 return "ℹ️ No reminder channel or DM user configured yet — skipped re-sending reminder."
 
             embed = build_ai_confirmation_embed(plan)
+            async def _on_confirm_error(context: str, exc: BaseException) -> None:
+                await self.report_error(
+                    context,
+                    exc,
+                    extra=(
+                        f"User: {interaction.user} ({interaction.user.id})\n"
+                        f"Guild: {interaction.guild_id}\n"
+                        f"Action: {plan.action}"
+                    ),
+                )
+
             view = CalendarConfirmView(
                 requester_id=interaction.user.id,
                 plan=plan,
                 calendar_client=self.calendar_client,
                 on_committed=_after_ai_commit,
+                on_error=_on_confirm_error,
             )
             sent_msg = await interaction.followup.send(embed=embed, view=view, ephemeral=True, wait=True)
             view.message = sent_msg
@@ -583,6 +622,12 @@ class StudyScheduleBot(discord.Client):
             try:
                 schedule, changed, _notified = await self.sync_calendar(notify_on_change=False)
             except Exception as exc:
+                logger.exception("Manual calendar sync failed")
+                await self.report_error(
+                    "Command /sync_calendar",
+                    exc,
+                    extra=f"User: {interaction.user} ({interaction.user.id})\nGuild: {interaction.guild_id}",
+                )
                 await interaction.followup.send(f"❌ Calendar sync failed: `{exc}`", ephemeral=True)
                 return
 
@@ -617,6 +662,11 @@ class StudyScheduleBot(discord.Client):
                 target_label = await self.post_weekly_reminder(settings)
             except Exception as exc:
                 logger.exception("Manual reminder failed for guild %s", interaction.guild_id)
+                await self.report_error(
+                    "Command /remind_now",
+                    exc,
+                    extra=f"User: {interaction.user} ({interaction.user.id})\nGuild: {interaction.guild_id}",
+                )
                 await interaction.followup.send(f"❌ Failed to send reminder: `{exc}`", ephemeral=True)
                 return
 
@@ -638,11 +688,68 @@ class StudyScheduleBot(discord.Client):
                 return
 
             await interaction.response.defer(ephemeral=True, thinking=True)
-            settings = self.settings_store.get(interaction.guild_id)
-            local_tz = get_local_timezone()
-            now = datetime.now(local_tz)
+            embed = await self.build_status_embed(guild_id=interaction.guild_id)
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
-            next_run = self._next_run_by_guild.get(interaction.guild_id)
+        async def _on_app_command_error(
+            interaction: discord.Interaction,
+            error: app_commands.AppCommandError,
+        ) -> None:
+            cmd_name = interaction.command.name if interaction.command else "unknown"
+            orig = getattr(error, "original", error)
+            logger.error("Unhandled app command error in /%s", cmd_name, exc_info=orig)
+            await self.report_error(
+                f"App command /{cmd_name}",
+                orig,
+                extra=(
+                    f"User: {interaction.user} ({interaction.user.id})\n"
+                    f"Guild: {interaction.guild_id}"
+                ),
+            )
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.send_message(
+                        f"❌ Command failed: `{orig}`",
+                        ephemeral=True,
+                    )
+                except discord.HTTPException:
+                    pass
+
+        self.tree.on_error = _on_app_command_error
+
+    async def build_status_embed(self, guild_id: int | None = None) -> discord.Embed:
+        """Build the /bot_status embed for a specific guild or an overall startup summary."""
+        local_tz = get_local_timezone()
+        now = datetime.now(local_tz)
+
+        try:
+            schedule = await self.calendar_client.get_schedule()
+            this_count = len(schedule.events_in_range(schedule.this_week_start, schedule.this_week_end))
+            next_count = len(schedule.events_in_range(schedule.next_week_start, schedule.next_week_end))
+            sync_unix = int(schedule.synced_at.timestamp())
+            mode = "Read/Write (Service Account)" if self.calendar_client.supports_write else "Read-Only (iCal)"
+            cal_status = (
+                f"✅ Connected — {mode} (last synced <t:{sync_unix}:R>)\n"
+                f"This week: **{this_count}** | Next week: **{next_count}**"
+            )
+        except Exception as exc:
+            cal_status = f"❌ Error: `{exc}`"
+
+        ai_status = (
+            f"✅ Enabled (`{self.config.gemini_model}`)"
+            if self.ai_planner is not None
+            else "Disabled (set `GEMINI_API_KEY` in `.env`)"
+        )
+
+        embed = discord.Embed(
+            title="🤖 Schedule Bot Status",
+            color=discord.Color.green() if cal_status.startswith("✅") else discord.Color.orange(),
+            timestamp=now,
+        )
+
+        if guild_id is not None:
+            settings = self.settings_store.get(guild_id)
+            next_run = self._next_run_by_guild.get(guild_id)
             if next_run is None and settings.has_reminder_schedule:
                 next_run = self._refresh_guild_next_run(settings)
 
@@ -659,30 +766,6 @@ class StudyScheduleBot(discord.Client):
             else:
                 target_text = "Not set (use `/set_channel` or `dm_user` in `/set_reminder`)"
 
-            try:
-                schedule = await self.calendar_client.get_schedule()
-                this_count = len(schedule.events_in_range(schedule.this_week_start, schedule.this_week_end))
-                next_count = len(schedule.events_in_range(schedule.next_week_start, schedule.next_week_end))
-                sync_unix = int(schedule.synced_at.timestamp())
-                mode = "Read/Write (Service Account)" if self.calendar_client.supports_write else "Read-Only (iCal)"
-                cal_status = (
-                    f"✅ Connected — {mode} (last synced <t:{sync_unix}:R>)\n"
-                    f"This week: **{this_count}** | Next week: **{next_count}**"
-                )
-            except Exception as exc:
-                cal_status = f"❌ Error: `{exc}`"
-
-            ai_status = (
-                f"✅ Enabled (`{self.config.gemini_model}`)"
-                if self.ai_planner is not None
-                else "Disabled (set `GEMINI_API_KEY` in `.env`)"
-            )
-
-            embed = discord.Embed(
-                title="🤖 Schedule Bot Status",
-                color=discord.Color.green() if cal_status.startswith("✅") else discord.Color.orange(),
-                timestamp=now,
-            )
             embed.add_field(name="Delivery Target", value=target_text, inline=True)
             embed.add_field(
                 name="Display Timezones",
@@ -697,7 +780,50 @@ class StudyScheduleBot(discord.Client):
             embed.add_field(name="Gemini AI (/ai)", value=ai_status, inline=False)
             embed.add_field(name="Weekly Reminder", value=reminder_text, inline=False)
             embed.add_field(name="Calendar Sync (This & Next Week)", value=cal_status, inline=False)
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            return embed
+
+        all_settings = self.settings_store.list_all()
+        if all_settings:
+            summary_lines: list[str] = []
+            for settings in all_settings:
+                if settings.dm_user_id is not None:
+                    target = f"DM <@{settings.dm_user_id}>"
+                elif settings.channel_id is not None:
+                    target = f"<#{settings.channel_id}>"
+                else:
+                    target = "No target"
+                next_run = self._next_run_by_guild.get(settings.guild_id)
+                if next_run is None and settings.has_reminder_schedule:
+                    next_run = self._refresh_guild_next_run(settings)
+                next_part = f" (next <t:{int(next_run.timestamp())}:R>)" if next_run is not None else ""
+                summary_lines.append(
+                    f"• Guild `{settings.guild_id}`: {target} — {settings.reminder_summary}{next_part}"
+                )
+            reminders_summary = "\n".join(summary_lines)[:1024]
+        else:
+            reminders_summary = "No servers configured yet."
+
+        debug_target = (
+            f"DM <@{self.config.discord_debug_user_id}>"
+            if self.config.discord_debug_user_id is not None
+            else "Disabled"
+        )
+        embed.add_field(name="Connected Servers", value=str(len(self.guilds)), inline=True)
+        embed.add_field(
+            name="Display Timezones",
+            value=", ".join(DEFAULT_DISPLAY_TIMEZONES),
+            inline=True,
+        )
+        embed.add_field(
+            name="Bot Version",
+            value=self.version_info.format_for_discord(),
+            inline=True,
+        )
+        embed.add_field(name="Debug Notifications", value=debug_target, inline=True)
+        embed.add_field(name="Gemini AI (/ai)", value=ai_status, inline=False)
+        embed.add_field(name="Configured Reminders", value=reminders_summary, inline=False)
+        embed.add_field(name="Calendar Sync (This & Next Week)", value=cal_status, inline=False)
+        return embed
 
     async def setup_hook(self) -> None:
         if self.config.discord_guild_id is not None:
@@ -721,8 +847,108 @@ class StudyScheduleBot(discord.Client):
                 task.cancel()
         await super().close()
 
+    async def _send_debug_dm(
+        self,
+        *,
+        embed: discord.Embed,
+        file: discord.File | None = None,
+    ) -> bool:
+        user_id = self.config.discord_debug_user_id
+        if user_id is None:
+            return False
+        try:
+            user = await self._resolve_dm_user(user_id)
+            if file is not None:
+                await user.send(
+                    embed=embed,
+                    file=file,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                await user.send(
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            return True
+        except Exception as delivery_exc:
+            logger.warning("Failed to send debug DM to user %s: %s", user_id, delivery_exc)
+            return False
+
+    async def report_error(
+        self,
+        context: str,
+        exc: BaseException,
+        extra: str | None = None,
+    ) -> bool:
+        """Send detailed error content to the configured debug Discord account."""
+        if self.config.discord_debug_user_id is None:
+            return False
+
+        sig = (context, type(exc).__name__, str(exc))
+        now_mono = time.monotonic()
+        suppressed_count = 0
+        prev = self._last_error_sent.get(sig)
+        if prev is not None and self._error_cooldown_seconds > 0:
+            last_time, prev_suppressed = prev
+            if now_mono - last_time < self._error_cooldown_seconds:
+                self._last_error_sent[sig] = (last_time, prev_suppressed + 1)
+                return False
+            suppressed_count = prev_suppressed
+
+        embed, full_tb = build_error_embed(
+            context=context,
+            exc=exc,
+            timestamp=datetime.now(get_local_timezone()),
+            extra=extra,
+            suppressed_count=suppressed_count,
+        )
+        attachment = (
+            discord.File(io.BytesIO(full_tb.encode("utf-8")), filename="error_traceback.txt")
+            if full_tb is not None
+            else None
+        )
+        sent = await self._send_debug_dm(embed=embed, file=attachment)
+        if sent:
+            self._last_error_sent[sig] = (now_mono, 0)
+        return sent
+
+    async def send_startup_debug_report(self) -> bool:
+        """Send captured startup logs and bot status to the configured debug Discord account."""
+        if self.config.discord_debug_user_id is None:
+            return False
+
+        log_text = ""
+        if self.startup_log_buffer is not None:
+            log_text = self.startup_log_buffer.get_text()
+            logging.getLogger().removeHandler(self.startup_log_buffer)
+            self.startup_log_buffer.clear()
+
+        now = datetime.now(get_local_timezone())
+        log_embed = build_startup_log_embed(
+            log_text=log_text,
+            timestamp=now,
+            version_label=self.version_info.short_label,
+        )
+        status_embed = await self.build_status_embed(guild_id=None)
+
+        sent_log = await self._send_debug_dm(embed=log_embed)
+        sent_status = await self._send_debug_dm(embed=status_embed)
+        return sent_log and sent_status
+
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (id=%s)", self.user, self.user.id if self.user else "?")
+        if self.config.discord_debug_user_id is not None and not self._startup_report_sent:
+            self._startup_report_sent = True
+            try:
+                await self.send_startup_debug_report()
+            except Exception as exc:
+                logger.warning("Failed to send startup debug report: %s", exc)
+
+    async def on_error(self, event_method: str, *args: object, **kwargs: object) -> None:
+        _exc_type, exc, _tb = sys.exc_info()
+        logger.exception("Unhandled Discord event error in %s", event_method)
+        if exc is not None:
+            await self.report_error(f"Discord event: {event_method}", exc)
 
     async def _resolve_target_channel(self, channel_id: int) -> discord.abc.Messageable:
         channel = self.get_channel(channel_id)
@@ -833,10 +1059,15 @@ class StudyScheduleBot(discord.Client):
                     notice_text=notice_text,
                 )
                 notified.append(target)
-            except Exception:
+            except Exception as exc:
                 logger.exception(
                     "Failed to send schedule-updated reminder for guild %s",
                     settings.guild_id,
+                )
+                await self.report_error(
+                    "Schedule-updated reminder",
+                    exc,
+                    extra=f"Guild: {settings.guild_id}",
                 )
 
         return notified
@@ -875,8 +1106,9 @@ class StudyScheduleBot(discord.Client):
                 await asyncio.sleep(timedelta(hours=24).total_seconds())
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
                 logger.exception("Error in daily_sync_loop; retrying in 1 hour")
+                await self.report_error("daily_sync_loop", exc)
                 await asyncio.sleep(3600.0)
 
     async def weekly_reminder_loop(self) -> None:
@@ -909,10 +1141,15 @@ class StudyScheduleBot(discord.Client):
                         try:
                             await self.post_weekly_reminder(settings)
                             self.settings_store.mark_sent(settings.guild_id, slot_key)
-                        except Exception:
+                        except Exception as exc:
                             logger.exception(
                                 "Failed scheduled reminder for guild %s; will retry next tick",
                                 settings.guild_id,
+                            )
+                            await self.report_error(
+                                "Scheduled weekly reminder",
+                                exc,
+                                extra=f"Guild: {settings.guild_id}\nSlot: {slot_key}",
                             )
                             continue
 
@@ -921,6 +1158,7 @@ class StudyScheduleBot(discord.Client):
                 await asyncio.sleep(30.0)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
                 logger.exception("Error in weekly_reminder_loop; retrying in 60s")
+                await self.report_error("weekly_reminder_loop", exc)
                 await asyncio.sleep(60.0)

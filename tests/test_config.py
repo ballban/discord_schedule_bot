@@ -15,6 +15,7 @@ def test_load_config_service_account_and_gemini(
     for key in (
         "DISCORD_TOKEN",
         "DISCORD_GUILD_ID",
+        "DISCORD_DEBUG_USER_ID",
         "GOOGLE_CALENDAR_ID",
         "GOOGLE_SERVICE_ACCOUNT_FILE",
         "ICAL_URL",
@@ -34,6 +35,7 @@ def test_load_config_service_account_and_gemini(
             [
                 "DISCORD_TOKEN=test-token-123",
                 "DISCORD_GUILD_ID=111222333",
+                "DISCORD_DEBUG_USER_ID=999888777",
                 "GOOGLE_CALENDAR_ID=study@group.calendar.google.com",
                 "GOOGLE_SERVICE_ACCOUNT_FILE=credentials/sa.json",
                 "GEMINI_API_KEY=gemini-key-xyz",
@@ -46,6 +48,7 @@ def test_load_config_service_account_and_gemini(
     cfg = load_config(env_path=env_file, base_dir=tmp_path)
     assert cfg.discord_token == "test-token-123"
     assert cfg.discord_guild_id == 111222333
+    assert cfg.discord_debug_user_id == 999888777
     assert cfg.has_service_account is True
     assert cfg.google_calendar_id == "study@group.calendar.google.com"
     assert cfg.google_service_account_file == sa_file
@@ -89,6 +92,7 @@ def test_load_config_requires_token_and_calendar(
     for key in (
         "DISCORD_TOKEN",
         "DISCORD_GUILD_ID",
+        "DISCORD_DEBUG_USER_ID",
         "GOOGLE_CALENDAR_ID",
         "GOOGLE_SERVICE_ACCOUNT_FILE",
         "ICAL_URL",
@@ -96,7 +100,10 @@ def test_load_config_requires_token_and_calendar(
         monkeypatch.delenv(key, raising=False)
 
     env_file = tmp_path / ".env"
-    env_file.write_text("DISCORD_GUILD_ID=not-a-number\n", encoding="utf-8")
+    env_file.write_text(
+        "DISCORD_GUILD_ID=not-a-number\nDISCORD_DEBUG_USER_ID=also-invalid\n",
+        encoding="utf-8",
+    )
 
     with pytest.raises(ConfigError) as exc_info:
         load_config(env_path=env_file, base_dir=tmp_path)
@@ -104,6 +111,7 @@ def test_load_config_requires_token_and_calendar(
     msg = str(exc_info.value)
     assert "DISCORD_TOKEN" in msg
     assert "DISCORD_GUILD_ID" in msg
+    assert "DISCORD_DEBUG_USER_ID" in msg
     assert "calendar configuration" in msg
 
 

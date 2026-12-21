@@ -18,6 +18,7 @@ Copy `.env.example` to `.env`:
 
 - `DISCORD_TOKEN` *(required)*: Discord Bot Token (`Developer Portal -> Bot -> Reset Token`).
 - `DISCORD_GUILD_ID` *(optional)*: Server ID for instant slash command sync.
+- `DISCORD_DEBUG_USER_ID` *(optional)*: Discord user ID that receives startup logs and `bot_status` on every startup, plus detailed error tracebacks via DM whenever an error occurs.
 - `GOOGLE_CALENDAR_ID` *(recommended)*: Your dedicated study-session Google Calendar ID (enables read/write for `/ai`).
 - `GOOGLE_SERVICE_ACCOUNT_FILE` *(default: `credentials/google-service-account.json`)*: Path to your downloaded Service Account JSON key.
 - `ICAL_URL` *(optional read-only fallback)*: Public Google Calendar share link or `.ics` URL (used only if `GOOGLE_CALENDAR_ID` is blank; does not support `/ai` edits).

@@ -15,6 +15,7 @@ Project guidelines and architecture rules for `discord_schedule_bot`.
 - `src/calendar_client.py` — `GoogleCalendarServiceClient` (Service Account read/write), `PublicICalClient` (read-only iCal fallback), `CalendarSnapshotStore`, and `has_overlapping_changes` for daily two-week sync.
 - `src/ai_planner.py` — `GeminiCalendarPlanner` and `parse_action_plan` for natural-language `/ai` edits with `input_timezone` wall-clock parsing and `RRULE` validation.
 - `src/formatter.py` — Discord Embed formatting (`build_schedule_embed`) with `<t:unix:F>` timestamps, `Asia/Tokyo` & `America/New_York` references, and clickable `Google Calendar` web links.
+- `src/debug_notifier.py` — Startup log buffering (`StartupLogBuffer`) and Discord embed builders for startup logs and detailed error reports sent to `DISCORD_DEBUG_USER_ID`.
 - `src/scheduler.py` — Next-run weekly schedule calculation (`next_weekly_run`).
 - `src/bot.py` — `StudyScheduleBot`, slash commands (`/set_channel`, `/set_reminder`, `/ai`, `/remind_now`, `/sync_calendar`, `/bot_status`), `CalendarConfirmView`, and background `daily_sync_loop` / `weekly_reminder_loop`.
 - `tests/` — Pytest suite covering config, guild settings, calendar clients/snapshots, AI planner, embed formatter, scheduler, and bot helpers.
@@ -35,6 +36,7 @@ Project guidelines and architecture rules for `discord_schedule_bot`.
    - Weekly windows run Monday `00:00:00` through next Monday `00:00:00` in `Asia/Tokyo` (`DEFAULT_WEEK_TIMEZONE`), and events are included strictly by their `start` time (`start <= ev.start < end`) so overnight Sunday events do not carry into the next week.
    - Daily change detection must compare only the overlapping window between snapshots (`has_overlapping_changes`) so Monday rollovers do not trigger false alerts.
    - Display timezones in reminder embeds are `Asia/Tokyo` and `America/New_York` (`DEFAULT_DISPLAY_TIMEZONES`).
+   - If `DISCORD_DEBUG_USER_ID` is configured, send captured startup logs and global `bot_status` once per process startup in `on_ready`, and DM detailed error tracebacks (with cooldown deduping for identical errors and safe failure swallowing) on errors without exposing the debug user ID in guild `/bot_status` responses.
 
 ## Verification, Versioning & Security
 

@@ -39,6 +39,7 @@ class BotConfig:
     gemini_model: str
     guild_settings_file: Path
     calendar_snapshot_file: Path
+    discord_debug_user_id: int | None = None
 
     @property
     def has_service_account(self) -> bool:
@@ -87,6 +88,7 @@ def load_config(
     for key in (
         "DISCORD_TOKEN",
         "DISCORD_GUILD_ID",
+        "DISCORD_DEBUG_USER_ID",
         "GOOGLE_CALENDAR_ID",
         "GOOGLE_SERVICE_ACCOUNT_FILE",
         "ICAL_URL",
@@ -109,6 +111,15 @@ def load_config(
     discord_guild_id = None
     try:
         discord_guild_id = _parse_optional_int(values.get("DISCORD_GUILD_ID"), "DISCORD_GUILD_ID")
+    except ConfigError as exc:
+        errors.append(str(exc))
+
+    discord_debug_user_id = None
+    try:
+        discord_debug_user_id = _parse_optional_int(
+            values.get("DISCORD_DEBUG_USER_ID"),
+            "DISCORD_DEBUG_USER_ID",
+        )
     except ConfigError as exc:
         errors.append(str(exc))
 
@@ -172,4 +183,5 @@ def load_config(
         gemini_model=gemini_model,
         guild_settings_file=guild_settings_file,
         calendar_snapshot_file=calendar_snapshot_file,
+        discord_debug_user_id=discord_debug_user_id,
     )

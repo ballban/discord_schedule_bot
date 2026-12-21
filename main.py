@@ -14,13 +14,14 @@ from src.calendar_client import (
     PublicICalClient,
 )
 from src.config import ConfigError, load_config
+from src.debug_notifier import DEFAULT_LOG_FORMAT, StartupLogBuffer
 from src.version import get_version_info
 
 
 def main() -> int:
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        format=DEFAULT_LOG_FORMAT,
     )
 
     project_root = Path(__file__).resolve().parent
@@ -30,6 +31,11 @@ def main() -> int:
         print(f"\n[Configuration error]\n{exc}\n", file=sys.stderr)
         print("See README.md and .env.example for setup instructions.", file=sys.stderr)
         return 1
+
+    startup_log_buffer: StartupLogBuffer | None = None
+    if config.discord_debug_user_id is not None:
+        startup_log_buffer = StartupLogBuffer(max_lines=60)
+        logging.getLogger().addHandler(startup_log_buffer)
 
     calendar_client: CalendarBackend
     if config.has_service_account:
@@ -57,8 +63,13 @@ def main() -> int:
         calendar_client=calendar_client,
         ai_planner=ai_planner,
         version_info=version_info,
+        startup_log_buffer=startup_log_buffer,
     )
-    bot.run(config.discord_token, log_handler=None)
+    try:
+        bot.run(config.discord_token, log_handler=None)
+    finally:
+        if startup_log_buffer is not None:
+            logging.getLogger().removeHandler(startup_log_buffer)
     return 0
 
 
