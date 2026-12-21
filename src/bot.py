@@ -17,6 +17,7 @@ from src.calendar_client import (
     CalendarEvent,
     CalendarSnapshotStore,
     CachedSchedule,
+    DEFAULT_WEEK_TIMEZONE,
     get_local_timezone,
     has_overlapping_changes,
 )
@@ -56,8 +57,8 @@ COMMON_TIMEZONES = [
 DISPLAY_TIMEZONES = [ZoneInfo(tz) for tz in DEFAULT_DISPLAY_TIMEZONES]
 
 
-def _overlaps_window(start: datetime, end: datetime, win_start: datetime, win_end: datetime) -> bool:
-    return end > win_start and start < win_end
+def _starts_in_window(start: datetime, win_start: datetime, win_end: datetime) -> bool:
+    return win_start <= start < win_end
 
 
 def plan_affects_this_week(
@@ -66,26 +67,25 @@ def plan_affects_this_week(
     this_week_start: datetime,
     this_week_end: datetime,
 ) -> bool:
-    """Return True if an AI calendar edit affects any event in [this_week_start, this_week_end)."""
+    """Return True if an AI calendar edit affects any event starting in [this_week_start, this_week_end)."""
     if plan.action == "create":
-        assert plan.start is not None and plan.end is not None
-        return _overlaps_window(plan.start, plan.end, this_week_start, this_week_end)
+        assert plan.start is not None
+        return _starts_in_window(plan.start, this_week_start, this_week_end)
 
     if plan.action in {"delete", "update"} and plan.target_event is not None:
         ev = plan.target_event
-        if _overlaps_window(ev.start, ev.end, this_week_start, this_week_end):
+        if _starts_in_window(ev.start, this_week_start, this_week_end):
             return True
         if plan.scope == "series" and ev.recurring_event_id:
             if any(
                 e.recurring_event_id == ev.recurring_event_id
-                and _overlaps_window(e.start, e.end, this_week_start, this_week_end)
+                and _starts_in_window(e.start, this_week_start, this_week_end)
                 for e in pre_events
             ):
                 return True
         if plan.action == "update":
             new_start = plan.start or ev.start
-            new_end = plan.end or ev.end
-            if _overlaps_window(new_start, new_end, this_week_start, this_week_end):
+            if _starts_in_window(new_start, this_week_start, this_week_end):
                 return True
 
     return False
@@ -581,7 +581,7 @@ class StudyScheduleBot(discord.Client):
         async def sync_calendar_command(interaction: discord.Interaction) -> None:
             await interaction.response.defer(ephemeral=True, thinking=True)
             try:
-                schedule, changed, notified = await self.sync_calendar(notify_on_change=True)
+                schedule, changed, _notified = await self.sync_calendar(notify_on_change=False)
             except Exception as exc:
                 await interaction.followup.send(f"❌ Calendar sync failed: `{exc}`", ephemeral=True)
                 return
@@ -589,9 +589,9 @@ class StudyScheduleBot(discord.Client):
             this_count = len(schedule.events_in_range(schedule.this_week_start, schedule.this_week_end))
             next_count = len(schedule.events_in_range(schedule.next_week_start, schedule.next_week_end))
             change_note = (
-                f"\n🔔 Changes detected — sent updated reminder to: {', '.join(notified)}"
-                if changed and notified
-                else ("\n🔔 Calendar changes detected (no reminder target configured)." if changed else "")
+                "\nℹ️ Calendar changes detected since last sync (no reminder sent)."
+                if changed
+                else ""
             )
             await interaction.followup.send(
                 f"✅ Calendar synced! Found **{this_count}** event(s) this week and **{next_count}** event(s) next week.{change_note}",
@@ -755,7 +755,7 @@ class StudyScheduleBot(discord.Client):
             events=events,
             window_start=schedule.this_week_start,
             window_end=schedule.this_week_end,
-            local_tz=get_local_timezone(),
+            local_tz=ZoneInfo(DEFAULT_WEEK_TIMEZONE),
             display_timezones=DISPLAY_TIMEZONES,
             scope_label="This Week",
             is_scheduled=True,
@@ -843,9 +843,9 @@ class StudyScheduleBot(discord.Client):
 
     async def sync_calendar(
         self,
-        notify_on_change: bool = True,
+        notify_on_change: bool = False,
     ) -> tuple[CachedSchedule, bool, list[str]]:
-        """Refresh this week + next week cache and notify configured servers if events changed."""
+        """Refresh this week + next week cache; only notify if notify_on_change is explicitly True."""
         previous = self.snapshot_store.load()
         schedule = await self.calendar_client.get_schedule(force_refresh=True)
         changed = previous is not None and has_overlapping_changes(previous, schedule)
@@ -867,11 +867,11 @@ class StudyScheduleBot(discord.Client):
         return schedule, changed, notified
 
     async def daily_sync_loop(self) -> None:
-        """Background loop that syncs this week and next week once per day."""
+        """Background loop that silently syncs this week and next week once per day."""
         await self.wait_until_ready()
         while not self.is_closed():
             try:
-                await self.sync_calendar(notify_on_change=True)
+                await self.sync_calendar(notify_on_change=False)
                 await asyncio.sleep(timedelta(hours=24).total_seconds())
             except asyncio.CancelledError:
                 raise

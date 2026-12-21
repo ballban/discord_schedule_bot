@@ -20,6 +20,7 @@ from googleapiclient.discovery import build
 
 GOOGLE_CALENDAR_SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
 DEFAULT_EVENT_TIMEZONE = "America/New_York"
+DEFAULT_WEEK_TIMEZONE = "Asia/Tokyo"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,8 +51,8 @@ class CachedSchedule:
     events: list[CalendarEvent]
 
     def events_in_range(self, start: datetime, end: datetime) -> list[CalendarEvent]:
-        """Return events overlapping [start, end)."""
-        return [ev for ev in self.events if ev.end > start and ev.start < end]
+        """Return events whose start time falls within [start, end)."""
+        return [ev for ev in self.events if start <= ev.start < end]
 
 
 class CalendarBackend(Protocol):
@@ -101,15 +102,19 @@ def get_local_timezone() -> tzinfo:
     return tz
 
 
-def get_two_week_bounds(now: datetime | None = None) -> tuple[datetime, datetime, datetime, datetime]:
-    """Return (this_week_start, this_week_end, next_week_start, next_week_end) in local time.
+def get_two_week_bounds(
+    now: datetime | None = None,
+    week_tz: tzinfo | None = None,
+) -> tuple[datetime, datetime, datetime, datetime]:
+    """Return (this_week_start, this_week_end, next_week_start, next_week_end).
 
-    Weeks run Monday 00:00:00 (inclusive) through next Monday 00:00:00 (exclusive).
+    Weeks run Monday 00:00:00 (inclusive) through next Monday 00:00:00 (exclusive)
+    in `week_tz` (defaults to `Asia/Tokyo`).
     """
-    local_tz = get_local_timezone()
-    current = (now or datetime.now(local_tz)).astimezone(local_tz)
+    tz = week_tz or ZoneInfo(DEFAULT_WEEK_TIMEZONE)
+    current = (now or datetime.now(tz)).astimezone(tz)
     monday_date = current.date() - timedelta(days=current.weekday())
-    this_week_start = datetime.combine(monday_date, time.min, tzinfo=local_tz)
+    this_week_start = datetime.combine(monday_date, time.min, tzinfo=tz)
     this_week_end = this_week_start + timedelta(days=7)
     next_week_start = this_week_end
     next_week_end = next_week_start + timedelta(days=7)

@@ -31,11 +31,14 @@ Project guidelines and architecture rules for `discord_schedule_bot`.
 4. **Reminder & Visibility Rules**:
    - `/ai` interactions are ephemeral (`ephemeral=True`). After confirmation, re-send an updated reminder (prefixed with the updater's display name) **only** if `plan_affects_this_week(...)` is `True`.
    - Weekly reminders are disabled per server until configured via `/set_reminder`.
+   - Daily sync (`daily_sync_loop`) and `/sync_calendar` refresh the cache and snapshot silently (`notify_on_change=False`) without posting reminders; reminders are only sent on the configured weekly schedule, via `/remind_now`, or after confirming an `/ai` edit that affects this week.
+   - Weekly windows run Monday `00:00:00` through next Monday `00:00:00` in `Asia/Tokyo` (`DEFAULT_WEEK_TIMEZONE`), and events are included strictly by their `start` time (`start <= ev.start < end`) so overnight Sunday events do not carry into the next week.
    - Daily change detection must compare only the overlapping window between snapshots (`has_overlapping_changes`) so Monday rollovers do not trigger false alerts.
    - Display timezones in reminder embeds are `Asia/Tokyo` and `America/New_York` (`DEFAULT_DISPLAY_TIMEZONES`).
 
-## Verification & Security
+## Verification, Versioning & Security
 
+- Bump `VERSION` (SemVer: patch for fixes/small tweaks, minor for new features/behavior changes, major for breaking changes) before committing and pushing code changes so `/bot_status` and container builds reflect the new release.
 - Run tests after any code change:
   ```powershell
   .\.venv\Scripts\python.exe -m pytest -v

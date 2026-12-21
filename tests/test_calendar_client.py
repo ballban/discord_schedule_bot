@@ -153,6 +153,47 @@ def test_get_two_week_bounds() -> None:
     assert this_end.date().isoformat() == "2026-12-14"
     assert next_start == this_end
     assert next_end.date().isoformat() == "2026-12-21"
+    assert this_start.utcoffset() == timedelta(hours=9)
+
+    # Sunday 11:00 EST is Monday 01:00 JST -> week bounds must follow Asia/Tokyo.
+    now_ny = datetime(2026, 12, 20, 11, 0, tzinfo=ZoneInfo("America/New_York"))
+    ny_this_start, ny_this_end, _, _ = get_two_week_bounds(now_ny)
+    assert ny_this_start == datetime(2026, 12, 21, 0, 0, tzinfo=TOKYO)
+    assert ny_this_end == datetime(2026, 12, 28, 0, 0, tzinfo=TOKYO)
+
+
+def test_events_in_range_filters_by_start_time_only() -> None:
+    prev_start = datetime(2026, 12, 14, 0, 0, tzinfo=TOKYO)
+    prev_end = datetime(2026, 12, 21, 0, 0, tzinfo=TOKYO)
+    this_start = datetime(2026, 12, 21, 0, 0, tzinfo=TOKYO)
+    this_end = datetime(2026, 12, 28, 0, 0, tzinfo=TOKYO)
+
+    overnight_prev_event = CalendarEvent(
+        event_id="overnight_1",
+        title="Japanese-English study",
+        start=datetime(2026, 12, 20, 23, 0, tzinfo=TOKYO),
+        end=datetime(2026, 12, 21, 2, 30, tzinfo=TOKYO),
+        is_all_day=False,
+    )
+    exact_boundary_event = CalendarEvent(
+        event_id="boundary_1",
+        title="Monday Midnight Start",
+        start=datetime(2026, 12, 21, 0, 0, tzinfo=TOKYO),
+        end=datetime(2026, 12, 21, 1, 0, tzinfo=TOKYO),
+        is_all_day=False,
+    )
+    schedule = CachedSchedule(
+        source="Google Calendar (cal)",
+        synced_at=this_start,
+        this_week_start=this_start,
+        this_week_end=this_end,
+        next_week_start=this_end,
+        next_week_end=this_end + timedelta(days=7),
+        events=[overnight_prev_event, exact_boundary_event],
+    )
+
+    assert [e.event_id for e in schedule.events_in_range(prev_start, prev_end)] == ["overnight_1"]
+    assert [e.event_id for e in schedule.events_in_range(this_start, this_end)] == ["boundary_1"]
 
 
 def test_public_ical_client_daily_cache() -> None:

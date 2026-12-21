@@ -7,7 +7,7 @@ A Discord bot that syncs with a dedicated **Google Calendar** (via an isolated S
 - **Isolated Calendar Access (Service Account)**: Share only your dedicated study-session calendar with the Google Service Account—your other personal or work calendars remain completely inaccessible.
 - **Gemini AI Assistant with Confirmation (`/ai`)**: Ask in natural language (e.g., `"Cancel this Saturday's study session"` or `"Move Sunday's session 1 hour later"`). The bot shows an ephemeral **Confirm / Cancel** card before applying any change to Google Calendar; if the change affects this week, it immediately posts an updated reminder noting who updated it.
 - **Per-Server Weekly Reminders**: Configure target channel (or DM recipient), reminder weekday/time, and schedule timezone (`Asia/Tokyo` default) per Discord server via `/set_reminder`.
-- **Daily Two-Week Sync with Change Alerts**: Refreshes this week and next week once per day in the background (and on demand via `/sync_calendar`). If any event in the synced window is added, updated, or cancelled on Google Calendar, it automatically sends a new reminder.
+- **Daily Two-Week Sync (Silent Cache Refresh)**: Refreshes this week and next week once per day in the background (and on demand via `/sync_calendar`) without sending extra notifications. Reminders are only posted at the scheduled weekly time, via `/remind_now`, or after an `/ai` edit affecting this week.
 - **Cross-Timezone & DST Support**: Displays Discord dynamic timestamps (`<t:unix:F>`) alongside `Asia/Tokyo` and `America/New_York` times with automatic DST abbreviations.
 
 ---
