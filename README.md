@@ -1,5 +1,7 @@
 # Discord Study Session Reminder Bot (Google Calendar + Gemini AI)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A Discord bot that syncs with a dedicated **Google Calendar** (via an isolated Service Account for read/write, or a read-only public iCal URL), sends scheduled weekly reminders per server/DM, and lets admins create, update, or cancel sessions in natural language via **Gemini AI** with interactive confirmation buttons.
 
 ## Features
@@ -80,3 +82,9 @@ python main.py
 ```powershell
 pytest
 ```
+
+---
+
+## License
+
+This project is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).
